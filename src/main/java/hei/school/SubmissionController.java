@@ -5,6 +5,7 @@ import java.math.RoundingMode;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.List;
@@ -32,6 +33,50 @@ public class SubmissionController {
 
     @Autowired
     private JavaMailSender mailSender;
+
+    @PostMapping("/exercises/{id}/start")
+    public ResponseEntity<?> start(@PathVariable long id, @RequestBody Map<String, Object> body) {
+        if (body.get("studentId") == null || !(body.get("studentId") instanceof Number)) {
+            return ResponseEntity.badRequest().body(Map.of("error", "studentId est obligatoire"));
+        }
+        long studentId = ((Number) body.get("studentId")).longValue();
+
+        List<Map<String, Object>> exercises = jdbcTemplate.queryForList(
+                "SELECT duration_minutes FROM exercise WHERE id = ?", id);
+        if (exercises.isEmpty()) {
+            return ResponseEntity.status(404).body(Map.of("error", "Exercice introuvable"));
+        }
+        Integer durationMinutes = (Integer) exercises.get(0).get("duration_minutes");
+        if (durationMinutes == null) {
+            return ResponseEntity.unprocessableEntity().body(Map.of("error", "Cet exercice n'est pas minuté"));
+        }
+        Integer studentCount = jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM student WHERE id = ?", Integer.class, studentId);
+        if (studentCount == null || studentCount == 0) {
+            return ResponseEntity.status(404).body(Map.of("error", "Étudiant introuvable"));
+        }
+        Integer existingSubmission = jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM submission WHERE exercise_id = ? AND student_id = ?", Integer.class, id, studentId);
+        if (existingSubmission != null && existingSubmission > 0) {
+            return ResponseEntity.status(409).body(Map.of("error", "Cet étudiant a déjà soumis cet exercice"));
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        jdbcTemplate.update(
+                "INSERT INTO exercise_start (exercise_id, student_id, started_at) VALUES (?, ?, ?) ON CONFLICT (exercise_id, student_id) DO NOTHING",
+                id, studentId, Timestamp.valueOf(now));
+        Timestamp startedAt = jdbcTemplate.queryForObject(
+                "SELECT started_at FROM exercise_start WHERE exercise_id = ? AND student_id = ?",
+                Timestamp.class, id, studentId);
+        LocalDateTime startTime = startedAt.toLocalDateTime();
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("exerciseId", id);
+        result.put("startedAt", startTime);
+        result.put("expiresAt", startTime.plusMinutes(durationMinutes));
+        result.put("durationMinutes", durationMinutes);
+        return ResponseEntity.ok(result);
+    }
 
     @PostMapping("/exercises/{id}/submissions")
     public ResponseEntity<?> submit(@PathVariable long id, @RequestBody Map<String, Object> body) {
@@ -62,9 +107,26 @@ public class SubmissionController {
             return ResponseEntity.status(409).body(Map.of("error", "Cet étudiant a déjà soumis cet exercice"));
         }
 
-        LocalDate deadline = ((java.sql.Date) exercises.get(0).get("deadline")).toLocalDate();
         LocalDateTime now = LocalDateTime.now();
-        boolean late = lateDays(deadline, now) > 0;
+        Integer durationMinutes = (Integer) exercises.get(0).get("duration_minutes");
+        if (durationMinutes != null) {
+            List<Timestamp> starts = jdbcTemplate.query(
+                    "SELECT started_at FROM exercise_start WHERE exercise_id = ? AND student_id = ?",
+                    (rs, rowNum) -> rs.getTimestamp("started_at"), id, studentId);
+            if (starts.isEmpty()) {
+                return ResponseEntity.unprocessableEntity().body(Map.of("error", "Démarrez le minuteur avant de soumettre cet exercice"));
+            }
+            LocalDateTime startedAt = starts.get(0).toLocalDateTime();
+            LocalDateTime expiresAt = startedAt.plusMinutes(durationMinutes);
+            if (!now.isBefore(expiresAt)) {
+                return ResponseEntity.unprocessableEntity().body(Map.of(
+                        "error", "Le temps imparti de " + durationMinutes + " minutes est écoulé; la soumission est refusée"));
+            }
+        }
+
+        java.sql.Date sqlDeadline = (java.sql.Date) exercises.get(0).get("deadline");
+        LocalDate deadline = sqlDeadline == null ? null : sqlDeadline.toLocalDate();
+        boolean late = deadline != null && lateDays(deadline, now) > 0;
 
         jdbcTemplate.update(
                 "INSERT INTO submission (exercise_id, student_id, content, repo_url, submitted_at) VALUES (?, ?, ?, ?, ?)",
@@ -88,9 +150,10 @@ public class SubmissionController {
             return ResponseEntity.status(404).body(Map.of("error", "Soumission introuvable"));
         }
         Map<String, Object> row = rows.get(0);
-        LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
+        java.sql.Date sqlDeadline = (java.sql.Date) row.get("deadline");
+        LocalDate deadline = sqlDeadline == null ? null : sqlDeadline.toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
-        int lateDays = lateDays(deadline, submittedAt);
+        int lateDays = deadline == null ? 0 : lateDays(deadline, submittedAt);
 
         Map<String, Object> result = new HashMap<>();
         result.put("id", row.get("id"));
@@ -139,9 +202,10 @@ public class SubmissionController {
         jdbcTemplate.update("UPDATE submission SET raw_points = ?, feedback = ?, graded_at = now() WHERE id = ?",
                 points, feedback, id);
 
-        LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
+        java.sql.Date sqlDeadline = (java.sql.Date) row.get("deadline");
+        LocalDate deadline = sqlDeadline == null ? null : sqlDeadline.toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
-        int lateDays = lateDays(deadline, submittedAt);
+        int lateDays = deadline == null ? 0 : lateDays(deadline, submittedAt);
         int penalty = penaltyPercent(lateDays);
         BigDecimal rawPoints = BigDecimal.valueOf(points);
         BigDecimal rawGrade = gradeOutOf20(rawPoints, maxPoints);

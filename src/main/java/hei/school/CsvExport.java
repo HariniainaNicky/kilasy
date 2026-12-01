@@ -35,9 +35,10 @@ public class CsvExport {
         StringBuilder csv = new StringBuilder();
         csv.append("reference;etudiant;email;promotion;exercice;echeance;soumis_le;en_retard;note_sur_20\n");
         for (Map<String, Object> row : rows) {
-            LocalDate deadline = ((Date) row.get("deadline")).toLocalDate();
+            Date sqlDeadline = (Date) row.get("deadline");
+            LocalDate deadline = sqlDeadline == null ? null : sqlDeadline.toLocalDate();
             LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
-            int lateDays = lateDays(deadline, submittedAt);
+            int lateDays = deadline == null ? 0 : lateDays(deadline, submittedAt);
             String note = "";
             if (row.get("raw_points") != null) {
                 BigDecimal raw = (BigDecimal) row.get("raw_points");
