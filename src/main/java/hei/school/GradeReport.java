@@ -6,6 +6,7 @@ import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -55,16 +56,20 @@ public class GradeReport {
                 line.put("grade", null);
             } else {
                 LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
+                int lateDays = lateDays(deadline, submittedAt);
                 line.put("submittedAt", submittedAt);
-                line.put("late", submittedAt.toLocalDate().isAfter(deadline));
+                line.put("late", lateDays > 0);
+                line.put("lateDays", lateDays);
+                line.put("penaltyPercent", penaltyPercent(lateDays));
                 if (row.get("raw_points") == null) {
                     line.put("status", "EN ATTENTE DE CORRECTION");
                     line.put("grade", null);
                 } else {
                     BigDecimal raw = (BigDecimal) row.get("raw_points");
                     BigDecimal max = (BigDecimal) row.get("max_points");
-                    BigDecimal grade = raw.multiply(new BigDecimal("20")).divide(max, 1, RoundingMode.HALF_UP);
+                    BigDecimal grade = finalGrade(raw, max, lateDays);
                     line.put("status", "CORRIGÉ");
+                    line.put("rawGrade", gradeOutOf20(raw, max));
                     line.put("grade", grade);
                     line.put("feedback", row.get("feedback"));
                     total = total.add(grade);
@@ -82,5 +87,24 @@ public class GradeReport {
         report.put("exercises", lines);
         report.put("average", graded == 0 ? null : total.divide(new BigDecimal(graded), 2, RoundingMode.HALF_UP));
         return report;
+    }
+
+    private static int lateDays(LocalDate deadline, LocalDateTime submittedAt) {
+        return (int) Math.max(0, ChronoUnit.DAYS.between(deadline, submittedAt.toLocalDate()));
+    }
+
+    private static int penaltyPercent(int lateDays) {
+        return Math.min(50, 10 * lateDays);
+    }
+
+    private static BigDecimal gradeOutOf20(BigDecimal raw, BigDecimal max) {
+        return raw.multiply(BigDecimal.valueOf(20)).divide(max, 1, RoundingMode.HALF_UP);
+    }
+
+    private static BigDecimal finalGrade(BigDecimal raw, BigDecimal max, int lateDays) {
+        BigDecimal grade = gradeOutOf20(raw, max)
+                .multiply(BigDecimal.valueOf(100 - penaltyPercent(lateDays)))
+                .divide(BigDecimal.valueOf(100), 1, RoundingMode.HALF_UP);
+        return grade.max(BigDecimal.ZERO);
     }
 }

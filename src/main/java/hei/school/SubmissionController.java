@@ -1,9 +1,11 @@
 package hei.school;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,7 +62,7 @@ public class SubmissionController {
 
         LocalDate deadline = ((java.sql.Date) exercises.get(0).get("deadline")).toLocalDate();
         LocalDateTime now = LocalDateTime.now();
-        boolean late = now.toLocalDate().isAfter(deadline);
+        boolean late = lateDays(deadline, now) > 0;
 
         jdbcTemplate.update(
                 "INSERT INTO submission (exercise_id, student_id, content, repo_url, submitted_at) VALUES (?, ?, ?, ?, ?)",
@@ -86,6 +88,7 @@ public class SubmissionController {
         Map<String, Object> row = rows.get(0);
         LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
+        int lateDays = lateDays(deadline, submittedAt);
 
         Map<String, Object> result = new HashMap<>();
         result.put("id", row.get("id"));
@@ -94,12 +97,15 @@ public class SubmissionController {
         result.put("content", row.get("content"));
         result.put("repoUrl", row.get("repo_url"));
         result.put("submittedAt", submittedAt);
-        result.put("late", submittedAt.toLocalDate().isAfter(deadline));
+        result.put("late", lateDays > 0);
+        result.put("lateDays", lateDays);
+        result.put("penaltyPercent", penaltyPercent(lateDays));
         if (row.get("raw_points") != null) {
-            double raw = ((BigDecimal) row.get("raw_points")).doubleValue();
-            double max = ((BigDecimal) row.get("max_points")).doubleValue();
-            result.put("rawPoints", raw);
-            result.put("grade", Math.round(raw / max * 20 * 10) / 10.0);
+            BigDecimal raw = (BigDecimal) row.get("raw_points");
+            BigDecimal max = (BigDecimal) row.get("max_points");
+            result.put("rawPoints", raw.doubleValue());
+            result.put("rawGrade", gradeOutOf20(raw, max));
+            result.put("grade", finalGrade(raw, max, lateDays));
             result.put("feedback", row.get("feedback"));
         }
         return ResponseEntity.ok(result);
@@ -122,7 +128,8 @@ public class SubmissionController {
             return ResponseEntity.status(404).body(Map.of("error", "Soumission introuvable"));
         }
         Map<String, Object> row = rows.get(0);
-        double max = ((BigDecimal) row.get("max_points")).doubleValue();
+        BigDecimal maxPoints = (BigDecimal) row.get("max_points");
+        double max = maxPoints.doubleValue();
         if (points < 0 || points > max) {
             return ResponseEntity.badRequest().body(Map.of("error", "Les points doivent être entre 0 et " + max));
         }
@@ -130,12 +137,13 @@ public class SubmissionController {
         jdbcTemplate.update("UPDATE submission SET raw_points = ?, feedback = ?, graded_at = now() WHERE id = ?",
                 points, feedback, id);
 
-        // grade out of 20
-        double grade = Math.round(points / max * 20 * 10) / 10.0;
-
         LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
-        boolean late = submittedAt.toLocalDate().isAfter(deadline);
+        int lateDays = lateDays(deadline, submittedAt);
+        int penalty = penaltyPercent(lateDays);
+        BigDecimal rawPoints = BigDecimal.valueOf(points);
+        BigDecimal rawGrade = gradeOutOf20(rawPoints, maxPoints);
+        BigDecimal grade = finalGrade(rawPoints, maxPoints, lateDays);
 
         // notify the student by email
         String fullName = (String) row.get("full_name");
@@ -146,7 +154,11 @@ public class SubmissionController {
         message.setTo((String) row.get("email"));
         message.setSubject("Kilasy : nouvelle note pour " + title);
         String text = "Bonjour " + firstName + ",\n\n"
-                + "Ta note pour « " + title + " » est disponible : " + grade + "/20.\n";
+                + "Ta note pour « " + title + " » est disponible : " + formatGrade(grade) + "/20.\n";
+        if (lateDays > 0) {
+            text += "Retard de " + lateDays + (lateDays > 1 ? " jours" : " jour")
+                    + " : pénalité de " + penalty + " % (note brute " + formatGrade(rawGrade) + "/20).\n";
+        }
         if (feedback != null && !feedback.isBlank()) {
             text += "\nCommentaire de l'enseignant : " + feedback + "\n";
         }
@@ -159,9 +171,35 @@ public class SubmissionController {
         result.put("id", id);
         result.put("rawPoints", points);
         result.put("maxPoints", max);
+        result.put("rawGrade", rawGrade);
         result.put("grade", grade);
-        result.put("late", late);
+        result.put("late", lateDays > 0);
+        result.put("lateDays", lateDays);
+        result.put("penaltyPercent", penalty);
         result.put("feedback", feedback);
         return ResponseEntity.ok(result);
+    }
+
+    private static int lateDays(LocalDate deadline, LocalDateTime submittedAt) {
+        return (int) Math.max(0, ChronoUnit.DAYS.between(deadline, submittedAt.toLocalDate()));
+    }
+
+    private static int penaltyPercent(int lateDays) {
+        return Math.min(50, 10 * lateDays);
+    }
+
+    private static BigDecimal gradeOutOf20(BigDecimal raw, BigDecimal max) {
+        return raw.multiply(BigDecimal.valueOf(20)).divide(max, 1, RoundingMode.HALF_UP);
+    }
+
+    private static BigDecimal finalGrade(BigDecimal raw, BigDecimal max, int lateDays) {
+        BigDecimal grade = gradeOutOf20(raw, max)
+                .multiply(BigDecimal.valueOf(100 - penaltyPercent(lateDays)))
+                .divide(BigDecimal.valueOf(100), 1, RoundingMode.HALF_UP);
+        return grade.max(BigDecimal.ZERO);
+    }
+
+    private static String formatGrade(BigDecimal grade) {
+        return grade.toPlainString().replace('.', ',');
     }
 }
