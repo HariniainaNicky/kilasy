@@ -25,6 +25,8 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 public class SubmissionController {
 
+    private final SmsSender smsSender = new SimulatedSmsSender();
+
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
@@ -167,6 +169,13 @@ public class SubmissionController {
         mailSender.send(message);
         System.out.println("Email de note envoyé à " + row.get("email"));
 
+        try {
+            smsSender.send((String) row.get("phone"), "Votre note pour « " + title
+                    + " » est disponible : " + formatGrade(grade) + "/20.");
+        } catch (Exception ex) {
+            System.err.println("Échec de l'envoi du SMS à " + row.get("phone") + " : " + ex.getMessage());
+        }
+
         Map<String, Object> result = new HashMap<>();
         result.put("id", id);
         result.put("rawPoints", points);
@@ -201,5 +210,16 @@ public class SubmissionController {
 
     private static String formatGrade(BigDecimal grade) {
         return grade.toPlainString().replace('.', ',');
+    }
+
+    private interface SmsSender {
+        void send(String phone, String text);
+    }
+
+    private static class SimulatedSmsSender implements SmsSender {
+        @Override
+        public void send(String phone, String text) {
+            System.out.println("[SMS] " + phone + " : " + text);
+        }
     }
 }
